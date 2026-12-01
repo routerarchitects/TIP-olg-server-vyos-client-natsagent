@@ -1290,25 +1290,42 @@ Periodic health reporting runs independently of `state` reporting and is driven 
 
 ```go
 type HealthConfig struct {
-    Interval   int  `json:"interval"`
-    DNSLocal   bool `json:"dns-local"`
-    DNSRemote  bool `json:"dns-remote"`
-    DHCPLocal  bool `json:"dhcp-local"`
-    DHCPRemote bool `json:"dhcp-remote"`
+    Interval   *int  `json:"interval"`
+    DNSLocal   *bool `json:"dns-local"`
+    DNSRemote  *bool `json:"dns-remote"`
+    DHCPLocal  *bool `json:"dhcp-local"`
+    DHCPRemote *bool `json:"dhcp-remote"`
 }
 ```
 
+- **Defaults (per `metrics.health.yml`):** `interval: 60` (minimum `60`), `dns-local: true`, `dns-remote: true`, `dhcp-local: true`, `dhcp-remote: false`.
+- If `metrics.health` is absent or removed, fall back to defaults (or disable periodic cloud reporting if explicitly configured).
 - Active only after successful configuration application; retained on configure failure.
-- Missing booleans must be distinguishable from explicitly disabled checks.
+- On fresh boot before first configuration, `UUID` is `""` (converted to `0` by client) and mandatory `system` checks still run.
 
-### Collectors & Sanity Score
+### Collectors, Payload & Sanity Score
 
 Health checks are split into two categories with independent collection intervals, decoupled from the cloud reporting interval:
 
 1. **Cloud-controlled (`network`):** Controlled by `metrics.health` (`dns-local`, `dns-remote`, `dhcp-local`, `dhcp-remote`). Disabled checks are not executed and are reported as `disabled`.
-2. **Mandatory device-level (`system`):** Always executed on a local collection interval (e.g., 10s) regardless of cloud config: `vyos`, `nats`, `jetstream`, `kv`, `disk`, `memory`, `configuration`, and critical services.
+   - `dns-local`: Query local VyOS resolver (e.g., `127.0.0.1:53`) with a 2–3s timeout.
+   - `dns-remote`: Query configured upstream DNS for a known hostname (`skipped` if none configured).
+   - `dhcp-local`: Verify local DHCP daemon/lease readiness for configured LAN interfaces (`skipped` if none).
+   - `dhcp-remote`: Inspect WAN DHCP lease/address state without forcing renewal (`skipped` if static WAN).
+2. **Mandatory device-level (`system`):** Always executed on a local collection interval (e.g., 10s) regardless of cloud config:
+   - `vyos` (operational/configd readiness), `nats` (`r.client.Health()`), `jetstream` (`AccountInfo()`), `kv` (`kv.Status()`), `disk` (`Statfs` < 90–95%), `memory` (`/proc/meminfo` available > 10%), `configuration` (valid applied checkpoint), and critical services (`systemctl is-active`).
 
-- **Statuses:** `pass`, `fail`, `unknown` (including stale cached results), `disabled`, `skipped`.
-- **Health Manager:** Caches latest results from both categories; when the reporting interval fires, combines them into `payload` (`network` + `system`) and marks stale results as `unknown`.
-- **Sanity:** $\frac{\text{Passed checks}}{\text{Applicable checks}} \times 100$ (do not default to `100` when all checks are disabled or no valid results exist).
-- **Lifecycle:** `runHealthLoop(ctx)` / `publishHealthOnce(ctx)` with bounded timeouts, non-overlapping cycles, and publishing `agentcore.HealthEnvelope` (with applied config UUID) to `health.<target>`.
+- **Canonical Payload:**
+  ```json
+  {
+    "network": { "dns-local": { "status": "pass" } },
+    "system":  { "disk": { "status": "fail", "reason": "threshold-exceeded" } }
+  }
+  ```
+- **Statuses & Sanity:**
+  - `pass`: in denominator, counts as passed.
+  - `fail` / `unknown` (including cached results older than `2 × collection_interval`): in denominator, counts as failed.
+  - `disabled` / `skipped`: excluded from denominator.
+  - `Sanity = round(Passed / Applicable * 100)`; `0` if `Applicable == 0`; capped (e.g., `<= 50`) if any mandatory `system` check fails.
+- **Config Generation Consistency:** Tag `network` results with the applied config generation/UUID, invalidate on successful apply, and discard in-flight results from older generations.
+- **Lifecycle:** `runHealthLoop(ctx)` / `publishHealthOnce(ctx)` with bounded timeouts, non-overlapping cycles, and publishing `agentcore.HealthEnvelope` to `health.<target>`.
