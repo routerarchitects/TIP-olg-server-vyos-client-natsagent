@@ -1279,3 +1279,36 @@ Milestone 1 is complete when:
 [x] Integration test proves reconnection reconciliation on connection recovery.
 [x] Integration test proves startup reconcile failure handling.
 ```
+
+---
+
+## Health Reporting (`health.<target>`)
+
+Periodic health reporting runs independently of `state` reporting and is driven by `metrics.health` in the applied uCentral configuration.
+
+### Configuration (`metrics.health`)
+
+```go
+type HealthConfig struct {
+    Interval   int  `json:"interval"`
+    DNSLocal   bool `json:"dns-local"`
+    DNSRemote  bool `json:"dns-remote"`
+    DHCPLocal  bool `json:"dhcp-local"`
+    DHCPRemote bool `json:"dhcp-remote"`
+}
+```
+
+- Active only after successful configuration application; retained on configure failure.
+- Missing booleans must be distinguishable from explicitly disabled checks.
+
+### Collectors & Sanity Score
+
+Health checks are split into two categories with independent collection intervals, decoupled from the cloud reporting interval:
+
+1. **Cloud-controlled (`network`):** Controlled by `metrics.health` (`dns-local`, `dns-remote`, `dhcp-local`, `dhcp-remote`). Disabled checks are not executed and are reported as `disabled`.
+2. **Mandatory device-level (`system`):** Always executed on a local collection interval (e.g., 10s) regardless of cloud config: `vyos`, `nats`, `jetstream`, `kv`, `disk`, `memory`, `configuration`, and critical services.
+
+- **Statuses:** `pass`, `fail`, `unknown` (including stale cached results), `disabled`, `skipped`.
+- **Health Manager:** Caches latest results from both categories; when the reporting interval fires, combines them into `payload` (`network` + `system`) and marks stale results as `unknown`.
+- **Sanity:** $\frac{\text{Passed checks}}{\text{Applicable checks}} \times 100$ (do not default to `100` when all checks are disabled or no valid results exist).
+- **Lifecycle:** `runHealthLoop(ctx)` / `publishHealthOnce(ctx)` with bounded timeouts, non-overlapping cycles, and publishing `agentcore.HealthEnvelope` (with applied config UUID) to `health.<target>`.
