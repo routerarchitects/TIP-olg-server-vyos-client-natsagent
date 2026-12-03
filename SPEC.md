@@ -1298,23 +1298,41 @@ type HealthConfig struct {
 }
 ```
 
-- **Defaults (per `metrics.health.yml`):** `interval: 120` (2 minutes; schema minimum `60`), `dns-local: true`, `dns-remote: true`, `dhcp-local: true`, `dhcp-remote: false`.
+- **Defaults & Validation:**
+  - **Schema (`metrics.health.yml`):** `interval` must be an integer `>= 60` (no schema default); boolean defaults are `dns-local: true`, `dns-remote: true`, `dhcp-local: true`, `dhcp-remote: false`.
+  - **OLG-local default interval:** When `metrics.health` or `interval` is omitted, use the OLG-local default of `120s` (2 minutes).
+  - **Independent boolean resolution:** Apply schema-defined boolean defaults independently to omitted fields while preserving explicitly provided values, including `false`.
+  - **Reject invalid intervals:** Reject `0`, negative, non-integer, or `< 60s` intervals before applying the configuration.
 - **Atomic Persistence (Option A):** Persist `HealthConfig` inside `state.State` (`internal/state/store.go`) alongside `AppliedUUID` and `PhysicalPortRoles` in one atomic checkpoint save, so `AppliedUUID` and `HealthConfig` are always updated and restored together.
-- If `metrics.health` (or `interval`) is omitted, fall back to the `120s` (2-minute) default.
-- Active only after successful configuration application; retained on configure failure.
-- On fresh boot before first configuration, `UUID` is `""` (converted to `0` by client) and mandatory `system` checks still run on the default `120s` interval.
+- **Failure & Unprovisioned Behavior:** On validation or configuration failure, retain the previously applied configuration, UUID, and active health settings. On fresh boot before the first configuration is applied, `UUID` is `""` (converted to `0` by client) and mandatory `system` checks run at the OLG-local `120s` default interval.
 
 ### Collectors, Payload & Sanity Score
 
-Both categories are collected **directly on the reporting interval** inside `publishHealthOnce(ctx)` (no separate background cache or cache staleness):
+Both categories are collected **directly on the reporting interval** inside `publishHealthOnce(ctx)` (no separate background cache or cache staleness). Each collector must have a bounded per-check timeout and must not claim broader health than its probe establishes.
 
-1. **Cloud-controlled (`network`):** Controlled by `metrics.health` (`dns-local`, `dns-remote`, `dhcp-local`, `dhcp-remote`). Disabled checks are not executed and are reported as `disabled`.
-   - `dns-local`: Query local VyOS resolver (e.g., `127.0.0.1:53`) with a 2–3s timeout.
-   - `dns-remote`: Query configured upstream DNS for a known hostname (`skipped` if none configured).
-   - `dhcp-local`: Verify local DHCP daemon/lease readiness for configured LAN interfaces (`skipped` if none).
-   - `dhcp-remote`: Inspect WAN DHCP lease/address state without forcing renewal (`skipped` if static WAN).
-2. **Mandatory device-level (`system`):** Always executed alongside `network` checks regardless of cloud config:
-   - `vyos` (operational/configd readiness), `nats` (`r.client.Health()`), `jetstream` (`AccountInfo()`), `kv` (`kv.Status()`), `disk` (`Statfs` < 90–95%), `memory` (`/proc/meminfo` available > 10%), `configuration` (valid applied checkpoint), and critical services (`systemctl is-active`).
+#### 1. Cloud-Controlled (`network`) Collector Contracts
+Controlled by `metrics.health` (`dns-local`, `dns-remote`, `dhcp-local`, `dhcp-remote`). Disabled checks are not executed and report `disabled`.
+
+| Check | Objective | Data Source / Probe | Applicability (`skipped` if) | Timeout | `pass` / `fail` / `unknown` Criteria |
+| --- | --- | --- | --- | --- | --- |
+| `dns-local` | Verify local VyOS DNS forwarder/resolver responds to queries | UDP/TCP DNS `A` query for `localhost` (or configured local test name) against local resolver IP (`127.0.0.1:53` or applied LAN DNS listener IP) | Local DNS forwarding/service is not configured (`skipped`) | `2s` | `pass`: valid DNS reply (including `NOERROR`/`NXDOMAIN` from resolver); `fail`: connection refused, I/O error, or timeout; `unknown`: resolver address unparseable or probe setup error |
+| `dns-remote` | Verify configured upstream DNS resolver is reachable and resolves a public hostname | Direct DNS `A` query for `openwifi.telecominfraproject.com` (or configured probe hostname) against upstream DNS servers in applied config (fallback `/etc/resolv.conf` non-loopback servers) | No upstream DNS server configured (`skipped`) | `3s` | `pass`: at least one upstream server returns a valid `NOERROR` response with >=1 answer; `fail`: all upstream servers fail or time out; `unknown`: DNS config unreadable |
+| `dhcp-local` | Verify local DHCP server daemon readiness and pool availability (does **not** prove client L2/L3 reachability or lease allocation unless an active `DHCPDISCOVER` probe is used) | Check `kea-dhcp4` / `isc-dhcp-server` systemd/process state, readable lease file, and active pool utilization from configured LAN subnets (or non-committing `DHCPDISCOVER` → `DHCPOFFER`) | No LAN DHCP server configured in applied config (`skipped`) | `2s` | `pass`: daemon active, lease store readable, and >=1 free lease in pool (or `DHCPOFFER` received); `fail`: daemon inactive, pool exhausted (`0` free), or probe timeout; `unknown`: lease file/config parse error |
+| `dhcp-remote` | Verify WAN interface holds a valid, non-expired DHCP lease (does **not** prove upstream DHCP server responsiveness right now or Internet access) | Inspect WAN interface DHCP client lease file/state and assigned IPv4/IPv6 address & lease expiry without forcing renewal | WAN interface uses static addressing or no DHCP WAN interface exists (`skipped`) | `2s` | `pass`: WAN interface is up with a non-expired DHCP lease and assigned IP; `fail`: lease expired or no IP assigned; `unknown`: lease file/interface state unreadable |
+
+#### 2. Mandatory Device-Level (`system`) Collector Contracts
+Always executed alongside `network` checks regardless of cloud config:
+
+| Check | Objective | Data Source / Probe | Applicability | Timeout | `pass` / `fail` / `unknown` Criteria |
+| --- | --- | --- | --- | --- | --- |
+| `vyos` | Verify VyOS control-plane operational readiness | `vyos-configd` systemd unit active + lightweight configd/op-mode socket or `vyos-router` check | Always | `2s` | `pass`: `vyos-configd` active and responsive; `fail`: inactive or unresponsive; `unknown`: probe command execution error |
+| `nats` | Verify local NATS client connection | `r.client.Health()` / NATS connection state (`Connected`) | Always | `1s` | `pass`: connected; `fail`: disconnected or error; `unknown`: client uninitialized |
+| `jetstream` | Verify JetStream API responsiveness | `js.AccountInfo()` | Always | `2s` | `pass`: `AccountInfo` succeeds; `fail`: timeout or JetStream error; `unknown`: JetStream context unavailable |
+| `kv` | Verify desired-config JetStream KV bucket accessibility | `kv.Status()` on configured desired-config bucket | Always | `2s` | `pass`: `Status()` succeeds; `fail`: bucket missing or timeout; `unknown`: KV handle unavailable |
+| `disk` | Verify sufficient free space on critical filesystems | `syscall.Statfs` on `/`, `/config`, and `/var/log` (deduplicated by mountpoint) | Always | `1s` | `pass`: all checked mounts `< 85%` used (warn) and `< 90%` used; `fail`: any mount `>= 90%` used; `unknown`: `Statfs` error |
+| `memory` | Verify device is not under critical memory pressure | `/proc/meminfo` (`MemAvailable / MemTotal`) | Always | `1s` | `pass`: `MemAvailable > 10%` of `MemTotal`; `fail`: `MemAvailable <= 10%`; `unknown`: `/proc/meminfo` unreadable/unparseable |
+| `configuration` | Verify applied configuration checkpoint integrity | `state.Store.Load(ctx)` | Always | `1s` | `pass`: checkpoint valid with non-empty `AppliedUUID`, OR unprovisioned fresh boot (`IsZero() == true`, reported with `reason: "unprovisioned"`); `fail`: checkpoint corrupted/unreadable or `TopologyDegraded == true`; `unknown`: unexpected I/O error |
+| `services` | Verify critical VyOS/agent systemd units are active | `systemctl is-active` for `vyos-configd`, `vyos-router`, and `olg-vyos-nats-agent` (plus `kea-dhcp4` / `pdns-recursor` when enabled in applied config) | Always | `2s` | `pass`: all required units `active`; `fail`: any required unit `inactive`/`failed`; `unknown`: `systemctl` unavailable |
 
 - **Canonical Payload (`agentcore.HealthPayload`):**
   ```json
@@ -1329,4 +1347,10 @@ Both categories are collected **directly on the reporting interval** inside `pub
   - `disabled` / `skipped`: excluded from denominator.
   - `Sanity = round(Passed / Applicable * 100)`; `0` if `Applicable == 0`; capped (e.g., `<= 50`) if any mandatory `system` check fails.
 - **Config Consistency:** At the start of `publishHealthOnce(ctx)`, read `{AppliedUUID, AppliedAt, HealthConfig}` under one lock; before publishing, verify `(AppliedUUID, AppliedAt)` has not changed (discard if a new config was applied mid-collection).
-- **Lifecycle:** `runHealthLoop(ctx)` / `publishHealthOnce(ctx)` with bounded timeouts, non-overlapping cycles, and publishing `agentcore.HealthEnvelope` to `health.<target>`.
+- **Lifecycle (`runHealthLoop` / `publishHealthOnce`):**
+  - **Single non-overlapping loop:** Run `publishHealthOnce(ctx)` synchronously inside one cancellable loop (`runHealthLoop(ctx)`); never launch overlapping collection cycles.
+  - **First report & jitter:** Wait a bounded randomized startup jitter (`0–15s`) before the first `publishHealthOnce(ctx)`, then tick on the configured `interval` (default `120s`).
+  - **Dynamic interval reload:** On successful configure apply, if `interval` changed, reset the ticker to the new interval; if configure fails, keep the previous interval.
+  - **Whole-cycle deadline & per-check isolation:** Bound the entire `publishHealthOnce(ctx)` cycle with a `15s` context deadline; individual check errors/timeouts record `fail`/`unknown` for that check only and do not abort other checks.
+  - **Missed ticks & cancellation:** Skip any missed ticks (no backlog/catch-up runs). On `ctx.Done()`, cancel in-flight probes immediately and exit without publishing a partial report.
+  - **NATS reconnect:** If NATS is disconnected when a tick fires, drop that report without buffering; on NATS reconnect, resume with fresh observations on the next tick.
