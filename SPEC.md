@@ -1299,6 +1299,7 @@ type HealthConfig struct {
 ```
 
 - **Defaults (per `metrics.health.yml`):** `interval: 60` (minimum `60`), `dns-local: true`, `dns-remote: true`, `dhcp-local: true`, `dhcp-remote: false`.
+- **Atomic Persistence (Option A):** Persist `HealthConfig` (and config generation) inside `state.State` (`internal/state/store.go`) alongside `AppliedUUID` and `PhysicalPortRoles` in one atomic checkpoint save, so `AppliedUUID` and `HealthConfig` are always updated and restored together.
 - If `metrics.health` is absent or removed, fall back to defaults (or disable periodic cloud reporting if explicitly configured).
 - Active only after successful configuration application; retained on configure failure.
 - On fresh boot before first configuration, `UUID` is `""` (converted to `0` by client) and mandatory `system` checks still run.
