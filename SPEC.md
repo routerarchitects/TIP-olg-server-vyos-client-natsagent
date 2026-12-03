@@ -1298,25 +1298,25 @@ type HealthConfig struct {
 }
 ```
 
-- **Defaults (per `metrics.health.yml`):** `interval: 60` (minimum `60`), `dns-local: true`, `dns-remote: true`, `dhcp-local: true`, `dhcp-remote: false`.
-- **Atomic Persistence (Option A):** Persist `HealthConfig` (and config generation) inside `state.State` (`internal/state/store.go`) alongside `AppliedUUID` and `PhysicalPortRoles` in one atomic checkpoint save, so `AppliedUUID` and `HealthConfig` are always updated and restored together.
-- If `metrics.health` is absent or removed, fall back to defaults (or disable periodic cloud reporting if explicitly configured).
+- **Defaults (per `metrics.health.yml`):** `interval: 120` (2 minutes; schema minimum `60`), `dns-local: true`, `dns-remote: true`, `dhcp-local: true`, `dhcp-remote: false`.
+- **Atomic Persistence (Option A):** Persist `HealthConfig` inside `state.State` (`internal/state/store.go`) alongside `AppliedUUID` and `PhysicalPortRoles` in one atomic checkpoint save, so `AppliedUUID` and `HealthConfig` are always updated and restored together.
+- If `metrics.health` (or `interval`) is omitted, fall back to the `120s` (2-minute) default.
 - Active only after successful configuration application; retained on configure failure.
-- On fresh boot before first configuration, `UUID` is `""` (converted to `0` by client) and mandatory `system` checks still run.
+- On fresh boot before first configuration, `UUID` is `""` (converted to `0` by client) and mandatory `system` checks still run on the default `120s` interval.
 
 ### Collectors, Payload & Sanity Score
 
-Health checks are split into two categories with independent collection intervals, decoupled from the cloud reporting interval:
+Both categories are collected **directly on the reporting interval** inside `publishHealthOnce(ctx)` (no separate background cache or cache staleness):
 
 1. **Cloud-controlled (`network`):** Controlled by `metrics.health` (`dns-local`, `dns-remote`, `dhcp-local`, `dhcp-remote`). Disabled checks are not executed and are reported as `disabled`.
    - `dns-local`: Query local VyOS resolver (e.g., `127.0.0.1:53`) with a 2–3s timeout.
    - `dns-remote`: Query configured upstream DNS for a known hostname (`skipped` if none configured).
    - `dhcp-local`: Verify local DHCP daemon/lease readiness for configured LAN interfaces (`skipped` if none).
    - `dhcp-remote`: Inspect WAN DHCP lease/address state without forcing renewal (`skipped` if static WAN).
-2. **Mandatory device-level (`system`):** Always executed on a local collection interval (e.g., 10s) regardless of cloud config:
+2. **Mandatory device-level (`system`):** Always executed alongside `network` checks regardless of cloud config:
    - `vyos` (operational/configd readiness), `nats` (`r.client.Health()`), `jetstream` (`AccountInfo()`), `kv` (`kv.Status()`), `disk` (`Statfs` < 90–95%), `memory` (`/proc/meminfo` available > 10%), `configuration` (valid applied checkpoint), and critical services (`systemctl is-active`).
 
-- **Canonical Payload:**
+- **Canonical Payload (`agentcore.HealthPayload`):**
   ```json
   {
     "network": { "dns-local": { "status": "pass" } },
@@ -1325,8 +1325,8 @@ Health checks are split into two categories with independent collection interval
   ```
 - **Statuses & Sanity:**
   - `pass`: in denominator, counts as passed.
-  - `fail` / `unknown` (including cached results older than `2 × collection_interval`): in denominator, counts as failed.
+  - `fail` / `unknown`: in denominator, counts as failed.
   - `disabled` / `skipped`: excluded from denominator.
   - `Sanity = round(Passed / Applicable * 100)`; `0` if `Applicable == 0`; capped (e.g., `<= 50`) if any mandatory `system` check fails.
-- **Config Generation Consistency:** Tag `network` results with the applied config generation/UUID, invalidate on successful apply, and discard in-flight results from older generations.
+- **Config Consistency:** At the start of `publishHealthOnce(ctx)`, read `{AppliedUUID, AppliedAt, HealthConfig}` under one lock; before publishing, verify `(AppliedUUID, AppliedAt)` has not changed (discard if a new config was applied mid-collection).
 - **Lifecycle:** `runHealthLoop(ctx)` / `publishHealthOnce(ctx)` with bounded timeouts, non-overlapping cycles, and publishing `agentcore.HealthEnvelope` to `health.<target>`.
