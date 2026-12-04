@@ -1300,9 +1300,9 @@ type HealthConfig struct {
 
 - **Defaults & Validation:**
   - **Schema (`metrics.health.yml`):** `interval` must be an integer `>= 60` (no schema default); boolean defaults are `dns-local: true`, `dns-remote: true`, `dhcp-local: true`, `dhcp-remote: false`.
-  - **OLG-local default interval:** Enforce `interval >= 60` (no upper bound). When `metrics.health` or `interval` is omitted, use the OLG-local default of `120s` (2 minutes).
+  - **OLG-local bounds & default interval:** Enforce `60 <= interval <= 86400` (24-hour maximum, matching `agentcore.HealthEnvelope.IntervalSeconds`; use overflow-safe duration arithmetic). When `metrics.health` or `interval` is omitted, use the OLG-local default of `120s` (2 minutes).
   - **Independent boolean resolution:** Apply schema-defined boolean defaults independently to omitted fields while preserving explicitly provided values, including `false`.
-  - **Reject invalid intervals:** Reject `0`, negative, non-integer, or `< 60s` intervals before applying the configuration.
+  - **Reject invalid intervals:** Reject `0`, negative, non-integer, `< 60s`, or `> 86400s` intervals before applying the configuration (include boundary tests for `59`, `60`, `86400`, `86401`, and large integers).
 - **Atomic Persistence (Option A):** Persist `HealthConfig` inside `state.State` (`internal/state/store.go`) alongside `AppliedUUID` and `PhysicalPortRoles` in one atomic checkpoint save, so `AppliedUUID` and `HealthConfig` are always updated and restored together.
 - **Failure & Unprovisioned Behavior:** On validation or configuration failure, retain the previously applied configuration, UUID, and active health settings. On fresh boot before the first configuration is applied, `UUID` is `""` (converted to `0` by client) and mandatory `system` checks run at the OLG-local `120s` default interval.
 
