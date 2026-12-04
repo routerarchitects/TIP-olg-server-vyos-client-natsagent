@@ -1279,3 +1279,76 @@ Milestone 1 is complete when:
 [x] Integration test proves reconnection reconciliation on connection recovery.
 [x] Integration test proves startup reconcile failure handling.
 ```
+
+---
+
+## Health Reporting (`health.<target>`)
+
+Periodic health reporting runs independently of `state` reporting and is driven by `metrics.health` in the applied uCentral configuration.
+
+### Configuration (`metrics.health`)
+
+```go
+type HealthConfig struct {
+    Interval   *int  `json:"interval"`
+    DNSLocal   *bool `json:"dns-local"`
+    DNSRemote  *bool `json:"dns-remote"`
+    DHCPLocal  *bool `json:"dhcp-local"`
+    DHCPRemote *bool `json:"dhcp-remote"`
+}
+```
+
+- **Defaults & Validation:**
+  - **Schema (`metrics.health.yml`):** `interval` must be an integer `>= 60` (no schema default); boolean defaults are `dns-local: true`, `dns-remote: true`, `dhcp-local: true`, `dhcp-remote: false`.
+  - **OLG-local bounds & default interval:** Enforce `60 <= interval <= 86400` (24-hour maximum, matching `agentcore.HealthEnvelope.IntervalSeconds`; use overflow-safe duration arithmetic). When `metrics.health` or `interval` is omitted, use the OLG-local default of `120s` (2 minutes).
+  - **Independent boolean resolution:** Apply schema-defined boolean defaults independently to omitted fields while preserving explicitly provided values, including `false`.
+  - **Reject invalid intervals:** Reject `0`, negative, non-integer, `< 60s`, or `> 86400s` intervals before applying the configuration (include boundary tests for `59`, `60`, `86400`, `86401`, and large integers).
+- **Atomic Persistence (Option A):** Persist `HealthConfig` inside `state.State` (`internal/state/store.go`) alongside `AppliedUUID` and `PhysicalPortRoles` in one atomic checkpoint save, so `AppliedUUID` and `HealthConfig` are always updated and restored together.
+- **Failure & Unprovisioned Behavior:** On validation or configuration failure, retain the previously applied configuration, UUID, and active health settings. On fresh boot before the first configuration is applied, `UUID` is `""` (converted to `0` by client) and mandatory `system` checks run at the OLG-local `120s` default interval.
+
+### Collectors, Payload & Sanity Score
+
+Both categories are collected **directly on the reporting interval** inside `publishHealthOnce(ctx)` (no separate background cache or cache staleness). Each collector must have a bounded per-check timeout and must not claim broader health than its probe establishes.
+
+#### 1. Cloud-Controlled (`network`) Collector Contracts
+Controlled by `metrics.health` (`dns-local`, `dns-remote`, `dhcp-local`, `dhcp-remote`). Disabled checks are not executed and report `disabled`.
+
+| Check | Objective | Data Source / Probe | Applicability (`skipped` if) | Timeout | `pass` / `fail` / `unknown` Criteria |
+| --- | --- | --- | --- | --- | --- |
+| `dns-local` | Verify local VyOS DNS forwarder/resolver responds to queries | UDP/TCP DNS `A` query for `localhost` (or configured local test name) against local resolver IP (`127.0.0.1:53` or applied LAN DNS listener IP) | Local DNS forwarding/service is not configured (`skipped`) | `2s` | `pass`: valid DNS reply (including `NOERROR`/`NXDOMAIN` from resolver); `fail`: connection refused, I/O error, or timeout; `unknown`: resolver address unparseable or probe setup error |
+| `dns-remote` | Verify configured upstream DNS resolver is reachable and resolves a public hostname | Direct DNS `A` query for `openwifi.telecominfraproject.com` (or configured probe hostname) against upstream DNS servers in applied config (fallback `/etc/resolv.conf` non-loopback servers) | No upstream DNS server configured (`skipped`) | `3s` | `pass`: at least one upstream server returns a valid `NOERROR` response with >=1 answer; `fail`: all upstream servers fail or time out; `unknown`: DNS config unreadable |
+| `dhcp-local` | Verify local DHCP server daemon readiness and pool availability across **all** configured LAN pools (verifies daemon + pool capacity; does **not** prove client L2/L3 reachability or live lease allocation) | Check `kea-dhcp4-server` / `isc-dhcp-server` systemd/process state, readable lease file, and active pool utilization for **every** configured LAN subnet | No LAN DHCP server configured in applied config (`skipped`) | `2s` | `pass`: daemon active, lease store readable, and **every** configured LAN pool has `>= 1` free lease; `fail`: daemon inactive, lease store unreadable, or **any** pool exhausted (`0` free, `reason: "pool_exhausted:<subnet>"`); `unknown`: config/lease parse error |
+| `dhcp-remote` | Verify **all** configured DHCP-enabled WAN interfaces are up and hold a valid, non-expired DHCP lease (does **not** prove upstream DHCP server responsiveness right now or Internet access) | Inspect interface link/operstate, DHCP client lease file/state, and assigned IPv4/IPv6 address & lease expiry for **every** DHCP-enabled WAN interface without forcing renewal | No DHCP-enabled WAN interface exists (`skipped`) | `2s` | `pass`: **every** DHCP-enabled WAN interface is up (`operstate == up`) with a non-expired DHCP lease and assigned IP; `fail`: **any** DHCP-enabled WAN interface is down (`reason: "interface_down:<iface>"`), has an expired lease (`reason: "lease_expired:<iface>"`), or has no IP assigned (`reason: "lease_missing:<iface>"`); `unknown`: lease file/interface state unreadable |
+
+#### 2. Mandatory Device-Level (`system`) Collector Contracts
+Always executed alongside `network` checks regardless of cloud config (`nats`, `jetstream`, and `kv` checks are owned by the Ubuntu host agent, not VyOS):
+
+| Check | Objective | Data Source / Probe | Applicability | Timeout | `pass` / `fail` / `unknown` Criteria |
+| --- | --- | --- | --- | --- | --- |
+| `vyos` | Verify VyOS control-plane operational readiness | `vyos-configd` systemd unit active + lightweight configd/op-mode socket or `vyos-router` check | Always | `2s` | `pass`: `vyos-configd` active and responsive; `fail`: inactive or unresponsive; `unknown`: probe command execution error |
+| `disk` | Verify sufficient free space on critical filesystems | `syscall.Statfs` on `/`, `/config`, and `/var/log` (deduplicated by mountpoint) | Always | `1s` | `pass`: all checked mounts `< 90%` used; `fail`: any mount `>= 90%` used (`reason: "threshold_exceeded:<mount>"`); `unknown`: `Statfs` error |
+| `memory` | Verify device is not under critical memory pressure | `/proc/meminfo` (`MemAvailable / MemTotal`) | Always | `1s` | `pass`: `MemAvailable > 10%` of `MemTotal`; `fail`: `MemAvailable <= 10%`; `unknown`: `/proc/meminfo` unreadable/unparseable |
+| `configuration` | Verify applied configuration checkpoint integrity | `state.Store.Load(ctx)` | Always | `1s` | `pass`: checkpoint valid with non-empty `AppliedUUID`, OR unprovisioned fresh boot (file absent / `IsZero() == true`, reported with `reason: "unprovisioned"`); `fail`: checkpoint JSON corrupted/invalid or `TopologyDegraded == true`; `unknown`: unexpected filesystem/permission I/O error |
+| `services` | Verify critical VyOS/agent systemd units are active | `systemctl is-active` for base units (`vyos-configd`, `vyos-router`, `olg-server-vyos-client-natsagent`) plus config-enabled units (`kea-dhcp4-server` / `isc-dhcp-server`, `pdns-recursor` when configured) | Always | `2s` | `pass`: all applicable required units `active`; `fail`: any applicable required unit `inactive`/`failed` (`reason: "service_inactive:<unit>"`); `unknown`: `systemctl` unavailable |
+
+- **Canonical Payload (`agentcore.HealthPayload`):**
+  ```json
+  {
+    "network": { "dns-local": { "status": "pass" } },
+    "system":  { "disk": { "status": "fail", "reason": "threshold-exceeded" } }
+  }
+  ```
+- **Statuses & Sanity:**
+  - `pass`: in denominator, counts as passed.
+  - `fail` / `unknown`: in denominator, counts as failed.
+  - `disabled` / `skipped`: excluded from denominator.
+  - `Sanity = round(Passed / Applicable * 100)`; `0` if `Applicable == 0`; capped at `50` (`min(rawScore, 50)`) if any mandatory `system` check is `fail` or `unknown`.
+- **Config Consistency:** At the start of `publishHealthOnce(ctx)`, read `{AppliedUUID, AppliedAt, HealthConfig}` under one lock; before publishing, verify `(AppliedUUID, AppliedAt)` has not changed (discard if a new config was applied mid-collection).
+- **Lifecycle (`runHealthLoop` / `publishHealthOnce`):**
+  - **Single non-overlapping loop:** Run `publishHealthOnce(ctx)` synchronously inside one cancellable loop (`runHealthLoop(ctx)`); never launch overlapping collection cycles.
+  - **First report & jitter:** As soon as the agent comes up, wait a bounded randomized startup jitter (`0–15s`), immediately run `publishHealthOnce(ctx)` to report initial health to `health.<target>`, and then tick periodically on the configured `interval` (default `120s`).
+  - **Dynamic interval reload:** On successful configure apply, if `metrics.health` (or `interval`) changed, immediately trigger one `publishHealthOnce(ctx)` (propagating the new `AppliedUUID` and `IntervalSeconds` to downstream aggregators so expiry windows update right away) and reset the ticker to the new interval; if configure fails, keep the previous interval.
+  - **Concurrent collection & whole-cycle deadline:** Execute independent `network` and `system` probes **concurrently** (each bounded by its `1–3s` per-check timeout) within a `15s` whole-cycle deadline (`cycleCtx`), so total collection finishes well within `15s` even when multiple probes time out. Individual check errors/timeouts record `fail`/`unknown` for that check only and do not abort other checks.
+  - **Missed ticks & cancellation:** Skip any missed ticks (no backlog/catch-up runs). On **agent shutdown** (`parentCtx.Done()`), cancel in-flight probes immediately and exit without publishing a partial report. If only the `15s` `cycleCtx` deadline expires while the agent is still running, mark any unfinished probes as `unknown` (`reason: "probe_timeout"`) and still publish the report so an unhealthy device is not silenced.
+  - **NATS reconnect:** If NATS is disconnected when a tick fires, drop that report without buffering; on NATS reconnect, resume with fresh observations on the next tick.
+  - **Interval propagation:** Populate `HealthEnvelope.IntervalSeconds` with the active health reporting interval so downstream aggregators know the exact expiry window.
