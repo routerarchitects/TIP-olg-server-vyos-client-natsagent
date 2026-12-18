@@ -1,5 +1,5 @@
-github.com/Telecominfraproject/olg-nats-agent-core v0.1.0 h1:4/f/kkKVBILFf8MfPio6Tl4TdBsphj39xv0b9U3q9m4=
-github.com/Telecominfraproject/olg-nats-agent-core v0.1.0/go.mod h1:x8jwIaFuqLgkccYWxVEteQO5SXyYDvug901Ig2SPY5g=
+github.com/Telecominfraproject/olg-nats-agent-core v0.2.0 h1:ymqFrGQdEaDnTVs1UDiqXmsDd+WZgjc5uSk6wIlI/LE=
+github.com/Telecominfraproject/olg-nats-agent-core v0.2.0/go.mod h1:x8jwIaFuqLgkccYWxVEteQO5SXyYDvug901Ig2SPY5g=
 github.com/Telecominfraproject/olg-renderer-vyos v0.1.0 h1:BYizonJQ7CsMxRp24pkj+0JgTPYwOuFFl/8gnUAKujQ=
 github.com/Telecominfraproject/olg-renderer-vyos v0.1.0/go.mod h1:/QAHdMErjgp34e6LTES+BJFc0JtrE0Kdn/vIEa7vGfY=
 github.com/klauspost/compress v1.18.5 h1:/h1gH5Ce+VWNLSWqPzOVn6XBO+vJbCNGvjoaGBFW2IE=
