@@ -19,12 +19,12 @@ import (
 )
 
 const (
-	defaultDiscoveryLeasePath        = "/run/olg/wan_dhcp_lease.json"
-	defaultDiscoveryBucket           = "discovery_state"
-	defaultDiscoveryLeaseKey         = "wan_dhcp"
-	defaultDiscoveryPollPeriod       = 10 * time.Second
-	defaultDiscoveryReconcilePeriod  = 60 * time.Second
-	maxDiscoveryReconcileBackoff     = 5 * time.Minute
+	defaultDiscoveryLeasePath       = "/run/olg/wan_dhcp_lease.json"
+	defaultDiscoveryBucket          = "discovery_state"
+	defaultDiscoveryLeaseKey        = "wan_dhcp"
+	defaultDiscoveryPollPeriod      = 10 * time.Second
+	defaultDiscoveryReconcilePeriod = 60 * time.Second
+	maxDiscoveryReconcileBackoff    = 5 * time.Minute
 )
 
 type discoveryRelayState struct {
