@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestRelayDiscoveryLeaseOnceDeduplicatesAndRetries(t *testing.T) {
@@ -198,4 +199,65 @@ func TestRelayDiscoveryLeaseValidationAndWithdrawalRetry(t *testing.T) {
 			t.Fatalf("expected retry of withdrawal Put to succeed; calls=%d last=%q", calls, string(last))
 		}
 	})
+}
+
+func TestRelayDiscoveryLeasePeriodicReconcileAndExpiry(t *testing.T) {
+	leasePath := filepath.Join(t.TempDir(), "wan_dhcp_lease.json")
+	payload := []byte(`{"event_type":"BOUND","lease_ip":"203.0.113.15","lease_expiry":1789134000,"option_224":"ctrl.example.com:15002","timestamp":1789126800}`)
+	if err := os.WriteFile(leasePath, payload, 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	r := &Runtime{}
+	var state discoveryRelayState
+	var puts [][]byte
+	pub := func(_ context.Context, data []byte) error {
+		puts = append(puts, append([]byte(nil), data...))
+		return nil
+	}
+
+	t0 := time.Unix(1789127000, 0).UTC()
+	// 1. Initial publish.
+	r.relayDiscoveryLeaseStep(context.Background(), leasePath, &state, t0, pub, nil)
+	if len(puts) != 1 {
+		t.Fatalf("expected 1 initial publish, got %d", len(puts))
+	}
+
+	// 2. Healthy present key after reconcile period -> 0 extra writes.
+	getCalls := 0
+	presentGet := func(context.Context) ([]byte, bool, error) {
+		getCalls++
+		return []byte(`{"event_type":"RENEW","timestamp":1789128000}`), true, nil
+	}
+	r.relayDiscoveryLeaseStep(context.Background(), leasePath, &state, t0.Add(61*time.Second), pub, presentGet)
+	if getCalls != 1 || len(puts) != 1 {
+		t.Fatalf("expected 1 get and 0 extra puts when key present; getCalls=%d puts=%d", getCalls, len(puts))
+	}
+
+	// 3. Missing key (deleted or recreated bucket) while lease is still valid -> restores original snapshot.
+	missingGet := func(context.Context) ([]byte, bool, error) {
+		getCalls++
+		return nil, false, nil
+	}
+	r.relayDiscoveryLeaseStep(context.Background(), leasePath, &state, t0.Add(122*time.Second), pub, missingGet)
+	if len(puts) != 2 || string(puts[1]) != string(payload) {
+		t.Fatalf("expected missing valid lease restored verbatim; puts=%d", len(puts))
+	}
+
+	// 4. Missing key AFTER lease expiry -> must NOT revive expired lease.
+	expiredTime := time.Unix(1789134001, 0).UTC()
+	r.relayDiscoveryLeaseStep(context.Background(), leasePath, &state, expiredTime, pub, missingGet)
+	if len(puts) != 2 {
+		t.Fatalf("expected expired lease NOT revived, got puts=%d", len(puts))
+	}
+
+	// 5. Reconcile read error applies bounded backoff.
+	errGet := func(context.Context) ([]byte, bool, error) {
+		getCalls++
+		return nil, false, errors.New("nats timeout")
+	}
+	r.relayDiscoveryLeaseStep(context.Background(), leasePath, &state, expiredTime.Add(61*time.Second), pub, errGet)
+	if state.reconcileBackoff != 2*defaultDiscoveryReconcilePeriod {
+		t.Fatalf("expected backoff doubled to %v, got %v", 2*defaultDiscoveryReconcilePeriod, state.reconcileBackoff)
+	}
 }
