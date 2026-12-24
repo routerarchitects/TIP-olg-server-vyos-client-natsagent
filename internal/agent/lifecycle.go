@@ -119,6 +119,9 @@ func (r *Runtime) Start(ctx context.Context) error {
 		go r.runStateLoop(r.ctx)
 	}
 
+	r.wg.Add(1)
+	go r.runDiscoveryRelayLoop(r.ctx)
+
 	return nil
 }
 
