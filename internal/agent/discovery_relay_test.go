@@ -63,3 +63,139 @@ func TestRelayDiscoveryLeaseOnceDeduplicatesAndRetries(t *testing.T) {
 		t.Fatalf("expected 2nd publish on lease change, got %d", len(published))
 	}
 }
+
+func TestRelayDiscoveryLeaseValidationAndWithdrawalRetry(t *testing.T) {
+	cases := []struct {
+		name    string
+		payload string
+		wantPub bool
+	}{
+		{
+			name:    "valid BOUND with options",
+			payload: `{"event_type":"BOUND","lease_ip":"203.0.113.15","lease_expiry":1789134000,"option_138":"198.51.100.10:15002","timestamp":1789126800}`,
+			wantPub: true,
+		},
+		{
+			name:    "valid RENEW without options",
+			payload: `{"event_type":"RENEW","lease_ip":"203.0.113.15","lease_expiry":1789134000,"timestamp":1789126800}`,
+			wantPub: true,
+		},
+		{
+			name:    "valid REBIND with IPv6",
+			payload: `{"event_type":"REBIND","lease_ip":"2001:db8::1","lease_expiry":1789134000,"option_224":"ctrl.example.com:15002","timestamp":1789126800}`,
+			wantPub: true,
+		},
+		{
+			name:    "valid EXPIRE zero expiry cleared options",
+			payload: `{"event_type":"EXPIRE","lease_ip":"203.0.113.15","lease_expiry":0,"option_138":"","option_224":"","timestamp":1789126800}`,
+			wantPub: true,
+		},
+		{
+			name:    "valid RELEASE zero expiry empty ip",
+			payload: `{"event_type":"RELEASE","lease_ip":"","lease_expiry":0,"timestamp":1789126800}`,
+			wantPub: true,
+		},
+		{
+			name:    "reject empty event_type",
+			payload: `{"event_type":"","lease_ip":"203.0.113.15","lease_expiry":1789134000,"timestamp":1789126800}`,
+			wantPub: false,
+		},
+		{
+			name:    "reject unknown event_type",
+			payload: `{"event_type":"PREINIT","lease_ip":"203.0.113.15","lease_expiry":1789134000,"timestamp":1789126800}`,
+			wantPub: false,
+		},
+		{
+			name:    "reject lowercase event_type",
+			payload: `{"event_type":"bound","lease_ip":"203.0.113.15","lease_expiry":1789134000,"timestamp":1789126800}`,
+			wantPub: false,
+		},
+		{
+			name:    "reject missing lease_ip on active event",
+			payload: `{"event_type":"BOUND","lease_expiry":1789134000,"timestamp":1789126800}`,
+			wantPub: false,
+		},
+		{
+			name:    "reject invalid lease_ip on active event",
+			payload: `{"event_type":"BOUND","lease_ip":"not-an-ip","lease_expiry":1789134000,"timestamp":1789126800}`,
+			wantPub: false,
+		},
+		{
+			name:    "reject zero timestamp on active event",
+			payload: `{"event_type":"BOUND","lease_ip":"203.0.113.15","lease_expiry":1789134000,"timestamp":0}`,
+			wantPub: false,
+		},
+		{
+			name:    "reject lease_expiry equal to timestamp",
+			payload: `{"event_type":"BOUND","lease_ip":"203.0.113.15","lease_expiry":1789126800,"timestamp":1789126800}`,
+			wantPub: false,
+		},
+		{
+			name:    "reject lease_expiry before timestamp",
+			payload: `{"event_type":"RENEW","lease_ip":"203.0.113.15","lease_expiry":1789120000,"timestamp":1789126800}`,
+			wantPub: false,
+		},
+		{
+			name:    "reject EXPIRE with non-zero lease_expiry",
+			payload: `{"event_type":"EXPIRE","lease_ip":"203.0.113.15","lease_expiry":1789134000,"timestamp":1789126800}`,
+			wantPub: false,
+		},
+		{
+			name:    "reject RELEASE carrying option_224",
+			payload: `{"event_type":"RELEASE","lease_ip":"203.0.113.15","lease_expiry":0,"option_224":"ctrl.example.com:15002","timestamp":1789126800}`,
+			wantPub: false,
+		},
+	}
+
+	prev := []byte(`{"event_type":"BOUND","lease_ip":"198.51.100.5","lease_expiry":1789134000,"timestamp":1789126800}`)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			leasePath := filepath.Join(t.TempDir(), "wan_dhcp_lease.json")
+			if err := os.WriteFile(leasePath, []byte(tc.payload), 0o644); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+			r := &Runtime{}
+			calls := 0
+			last := r.relayDiscoveryLeaseOnce(context.Background(), leasePath, prev, func(_ context.Context, _ []byte) error {
+				calls++
+				return nil
+			})
+			if tc.wantPub {
+				if calls != 1 || string(last) != tc.payload {
+					t.Fatalf("expected publish and updated lastPublished; calls=%d last=%q", calls, string(last))
+				}
+			} else {
+				if calls != 0 || string(last) != string(prev) {
+					t.Fatalf("expected invalid payload rejected leaving lastPublished unchanged; calls=%d last=%q", calls, string(last))
+				}
+			}
+		})
+	}
+
+	t.Run("failed withdrawal Put keeps lastPublished and retries", func(t *testing.T) {
+		leasePath := filepath.Join(t.TempDir(), "wan_dhcp_lease.json")
+		expire := []byte(`{"event_type":"EXPIRE","lease_ip":"198.51.100.5","lease_expiry":0,"option_138":"","option_224":"","timestamp":1789130000}`)
+		if err := os.WriteFile(leasePath, expire, 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		r := &Runtime{}
+		calls := 0
+		fail := true
+		pub := func(_ context.Context, _ []byte) error {
+			calls++
+			if fail {
+				return errors.New("kv put failed")
+			}
+			return nil
+		}
+		last := r.relayDiscoveryLeaseOnce(context.Background(), leasePath, prev, pub)
+		if calls != 1 || string(last) != string(prev) {
+			t.Fatalf("expected failed withdrawal Put to keep previous lastPublished; calls=%d last=%q", calls, string(last))
+		}
+		fail = false
+		last = r.relayDiscoveryLeaseOnce(context.Background(), leasePath, last, pub)
+		if calls != 2 || string(last) != string(expire) {
+			t.Fatalf("expected retry of withdrawal Put to succeed; calls=%d last=%q", calls, string(last))
+		}
+	})
+}

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"strings"
 	"time"
@@ -73,7 +74,8 @@ func (r *Runtime) relayDiscoveryLeaseOnce(
 		r.logWarn("invalid wan_dhcp lease payload", "path", leasePath, "error", err)
 		return lastPublished
 	}
-	if strings.TrimSpace(lease.EventType) == "" {
+	if err := validateWANDHCPLeasePayload(lease); err != nil {
+		r.logWarn("rejected invalid wan_dhcp lease payload", "path", leasePath, "event_type", lease.EventType, "error", err)
 		return lastPublished
 	}
 
@@ -88,6 +90,37 @@ func (r *Runtime) relayDiscoveryLeaseOnce(
 	}
 	r.logInfo("published wan_dhcp lease to discovery_state KV", "event_type", lease.EventType)
 	return append([]byte(nil), trimmed...)
+}
+
+func validateWANDHCPLeasePayload(lease WANDHCPLeasePayload) error {
+	event := strings.TrimSpace(lease.EventType)
+	switch event {
+	case "BOUND", "RENEW", "REBIND":
+		ipStr := strings.TrimSpace(lease.LeaseIP)
+		if ipStr == "" || net.ParseIP(ipStr) == nil {
+			return fmt.Errorf("invalid or missing lease_ip %q for active event %s", lease.LeaseIP, event)
+		}
+		if lease.Timestamp <= 0 {
+			return fmt.Errorf("invalid timestamp %d for active event %s (must be > 0)", lease.Timestamp, event)
+		}
+		if lease.LeaseExpiry <= lease.Timestamp {
+			return fmt.Errorf("invalid lease_expiry %d for active event %s (must be > timestamp %d)", lease.LeaseExpiry, event, lease.Timestamp)
+		}
+		return nil
+	case "EXPIRE", "RELEASE":
+		if lease.Timestamp <= 0 {
+			return fmt.Errorf("invalid timestamp %d for withdrawal event %s (must be > 0)", lease.Timestamp, event)
+		}
+		if lease.LeaseExpiry != 0 {
+			return fmt.Errorf("invalid lease_expiry %d for withdrawal event %s (must be 0)", lease.LeaseExpiry, event)
+		}
+		if strings.TrimSpace(lease.Option138) != "" || strings.TrimSpace(lease.Option224) != "" {
+			return fmt.Errorf("withdrawal event %s must not carry discovery options", event)
+		}
+		return nil
+	default:
+		return fmt.Errorf("unsupported event_type %q", lease.EventType)
+	}
 }
 
 func publishDiscoveryKV(ctx context.Context, natsCfg agentcore.NATSConfig, payload []byte) error {
