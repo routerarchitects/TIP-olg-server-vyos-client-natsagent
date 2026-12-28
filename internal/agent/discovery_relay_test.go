@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/nats-io/nats.go/jetstream"
 )
 
 func TestRelayDiscoveryLeaseOnceDeduplicatesAndRetries(t *testing.T) {
@@ -222,10 +224,16 @@ func TestRelayDiscoveryLeasePeriodicReconcileAndExpiry(t *testing.T) {
 	}
 
 	t0 := time.Unix(1789127000, 0).UTC()
+	var creates [][]byte
+	createFn := func(_ context.Context, data []byte) error {
+		creates = append(creates, append([]byte(nil), data...))
+		return nil
+	}
+
 	// 1. Initial publish.
-	r.relayDiscoveryLeaseStep(context.Background(), leasePath, &state, t0, pub, nil)
-	if len(puts) != 1 {
-		t.Fatalf("expected 1 initial publish, got %d", len(puts))
+	r.relayDiscoveryLeaseStep(context.Background(), leasePath, &state, t0, pub, nil, createFn)
+	if len(puts) != 1 || len(creates) != 0 {
+		t.Fatalf("expected 1 initial put and 0 creates, got puts=%d creates=%d", len(puts), len(creates))
 	}
 
 	// 2. Healthy present key after reconcile period -> 0 extra writes.
@@ -234,26 +242,37 @@ func TestRelayDiscoveryLeasePeriodicReconcileAndExpiry(t *testing.T) {
 		getCalls++
 		return []byte(`{"event_type":"RENEW","timestamp":1789128000}`), true, nil
 	}
-	r.relayDiscoveryLeaseStep(context.Background(), leasePath, &state, t0.Add(61*time.Second), pub, presentGet)
-	if getCalls != 1 || len(puts) != 1 {
-		t.Fatalf("expected 1 get and 0 extra puts when key present; getCalls=%d puts=%d", getCalls, len(puts))
+	r.relayDiscoveryLeaseStep(context.Background(), leasePath, &state, t0.Add(61*time.Second), pub, presentGet, createFn)
+	if getCalls != 1 || len(puts) != 1 || len(creates) != 0 {
+		t.Fatalf("expected 1 get and 0 extra writes when key present; getCalls=%d puts=%d creates=%d", getCalls, len(puts), len(creates))
 	}
 
-	// 3. Missing key (deleted or recreated bucket) while lease is still valid -> restores original snapshot.
+	// 3. Missing key (deleted or recreated bucket) while lease is still valid -> conditional kv.Create restores original snapshot.
 	missingGet := func(context.Context) ([]byte, bool, error) {
 		getCalls++
 		return nil, false, nil
 	}
-	r.relayDiscoveryLeaseStep(context.Background(), leasePath, &state, t0.Add(122*time.Second), pub, missingGet)
-	if len(puts) != 2 || string(puts[1]) != string(payload) {
-		t.Fatalf("expected missing valid lease restored verbatim; puts=%d", len(puts))
+	r.relayDiscoveryLeaseStep(context.Background(), leasePath, &state, t0.Add(122*time.Second), pub, missingGet, createFn)
+	if len(puts) != 1 || len(creates) != 1 || string(creates[0]) != string(payload) {
+		t.Fatalf("expected missing valid lease restored via create verbatim; puts=%d creates=%d", len(puts), len(creates))
+	}
+
+	// 3b. Concurrent key creation (ErrKeyExists) during recovery -> treated as success, no Put overwrite.
+	existsCalls := 0
+	existsCreate := func(context.Context, []byte) error {
+		existsCalls++
+		return jetstream.ErrKeyExists
+	}
+	r.relayDiscoveryLeaseStep(context.Background(), leasePath, &state, t0.Add(183*time.Second), pub, missingGet, existsCreate)
+	if existsCalls != 1 || len(puts) != 1 {
+		t.Fatalf("expected concurrent ErrKeyExists handled without Put overwrite; existsCalls=%d puts=%d", existsCalls, len(puts))
 	}
 
 	// 4. Missing key AFTER lease expiry -> must NOT revive expired lease.
 	expiredTime := time.Unix(1789134001, 0).UTC()
-	r.relayDiscoveryLeaseStep(context.Background(), leasePath, &state, expiredTime, pub, missingGet)
-	if len(puts) != 2 {
-		t.Fatalf("expected expired lease NOT revived, got puts=%d", len(puts))
+	r.relayDiscoveryLeaseStep(context.Background(), leasePath, &state, expiredTime, pub, missingGet, createFn)
+	if len(puts) != 1 || len(creates) != 1 {
+		t.Fatalf("expected expired lease NOT revived, got puts=%d creates=%d", len(puts), len(creates))
 	}
 
 	// 5. Reconcile read error applies bounded backoff.
@@ -261,15 +280,15 @@ func TestRelayDiscoveryLeasePeriodicReconcileAndExpiry(t *testing.T) {
 		getCalls++
 		return nil, false, errors.New("nats timeout")
 	}
-	r.relayDiscoveryLeaseStep(context.Background(), leasePath, &state, expiredTime.Add(61*time.Second), pub, errGet)
+	r.relayDiscoveryLeaseStep(context.Background(), leasePath, &state, expiredTime.Add(61*time.Second), pub, errGet, createFn)
 	if state.reconcileBackoff != 2*defaultDiscoveryReconcilePeriod {
 		t.Fatalf("expected backoff doubled to %v, got %v", 2*defaultDiscoveryReconcilePeriod, state.reconcileBackoff)
 	}
 
 	// 6. Fresh agent restart (empty lastPublished) with expired active lease MUST NOT publish.
 	var restartState discoveryRelayState
-	r.relayDiscoveryLeaseStep(context.Background(), leasePath, &restartState, expiredTime, pub, nil)
-	if len(puts) != 2 || restartState.lastPublished != nil {
-		t.Fatalf("expected expired active lease skipped on startup, got puts=%d lastPublished=%q", len(puts), string(restartState.lastPublished))
+	r.relayDiscoveryLeaseStep(context.Background(), leasePath, &restartState, expiredTime, pub, nil, createFn)
+	if len(puts) != 1 || len(creates) != 1 || restartState.lastPublished != nil {
+		t.Fatalf("expected expired active lease skipped on startup, got puts=%d creates=%d lastPublished=%q", len(puts), len(creates), string(restartState.lastPublished))
 	}
 }

@@ -50,14 +50,14 @@ func (r *Runtime) runDiscoveryRelayLoop(ctx context.Context) {
 	ticker := time.NewTicker(defaultDiscoveryPollPeriod)
 	defer ticker.Stop()
 
-	r.relayDiscoveryLeaseStep(ctx, defaultDiscoveryLeasePath, &state, time.Now().UTC(), nil, nil)
+	r.relayDiscoveryLeaseStep(ctx, defaultDiscoveryLeasePath, &state, time.Now().UTC(), nil, nil, nil)
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			r.relayDiscoveryLeaseStep(ctx, defaultDiscoveryLeasePath, &state, time.Now().UTC(), nil, nil)
+			r.relayDiscoveryLeaseStep(ctx, defaultDiscoveryLeasePath, &state, time.Now().UTC(), nil, nil, nil)
 		}
 	}
 }
@@ -69,7 +69,7 @@ func (r *Runtime) relayDiscoveryLeaseOnce(
 	publishFn func(context.Context, []byte) error,
 ) []byte {
 	state := discoveryRelayState{lastPublished: lastPublished}
-	r.relayDiscoveryLeaseStep(ctx, leasePath, &state, time.Now().UTC(), publishFn, nil)
+	r.relayDiscoveryLeaseStep(ctx, leasePath, &state, time.Now().UTC(), publishFn, nil, nil)
 	return state.lastPublished
 }
 
@@ -80,6 +80,7 @@ func (r *Runtime) relayDiscoveryLeaseStep(
 	now time.Time,
 	publishFn func(context.Context, []byte) error,
 	getFn func(context.Context) ([]byte, bool, error),
+	createFn func(context.Context, []byte) error,
 ) {
 	if state.reconcileBackoff <= 0 {
 		state.reconcileBackoff = defaultDiscoveryReconcilePeriod
@@ -134,12 +135,17 @@ func (r *Runtime) relayDiscoveryLeaseStep(
 		if !isActiveUnexpiredLease(lease, now) {
 			return
 		}
-		if publishFn == nil {
-			publishFn = func(pCtx context.Context, data []byte) error {
-				return publishDiscoveryKV(pCtx, r.coreConfig.NATS, data)
+		if createFn == nil {
+			createFn = func(cCtx context.Context, data []byte) error {
+				return createDiscoveryKV(cCtx, r.coreConfig.NATS, data)
 			}
 		}
-		if err := publishFn(ctx, trimmed); err != nil {
+		if err := createFn(ctx, trimmed); err != nil {
+			if errors.Is(err, jetstream.ErrKeyExists) {
+				// Another publisher created the key concurrently; preserve the newer record.
+				r.logInfo("wan_dhcp key created concurrently during recovery; preserving existing entry")
+				return
+			}
 			r.logWarn("failed to restore missing wan_dhcp in discovery_state KV", "error", err)
 			return
 		}
@@ -258,6 +264,58 @@ func publishDiscoveryKV(ctx context.Context, natsCfg agentcore.NATSConfig, paylo
 	}
 	if _, err := kv.Put(ctx, defaultDiscoveryLeaseKey, payload); err != nil {
 		return fmt.Errorf("put %s.%s: %w", defaultDiscoveryBucket, defaultDiscoveryLeaseKey, err)
+	}
+	return nil
+}
+
+// createDiscoveryKV conditionally creates wan_dhcp during missing-key recovery so a concurrent
+// publisher's newer record is never overwritten.
+func createDiscoveryKV(ctx context.Context, natsCfg agentcore.NATSConfig, payload []byte) error {
+	if len(natsCfg.Servers) == 0 {
+		return errors.New("no NATS servers configured")
+	}
+	opts := []nats.Option{
+		nats.Timeout(5 * time.Second),
+	}
+	if strings.TrimSpace(natsCfg.CredentialsFile) != "" {
+		opts = append(opts, nats.UserCredentials(natsCfg.CredentialsFile))
+	}
+	if natsCfg.TLS != nil && natsCfg.TLS.Enabled {
+		tlsCfg := &tls.Config{
+			MinVersion:         tls.VersionTLS12,
+			InsecureSkipVerify: natsCfg.TLS.InsecureSkipVerify,
+			ServerName:         natsCfg.TLS.ServerName,
+		}
+		if strings.TrimSpace(natsCfg.TLS.CAFile) != "" {
+			caPEM, err := os.ReadFile(natsCfg.TLS.CAFile)
+			if err != nil {
+				return fmt.Errorf("read NATS CA %q: %w", natsCfg.TLS.CAFile, err)
+			}
+			pool := x509.NewCertPool()
+			if !pool.AppendCertsFromPEM(caPEM) {
+				return fmt.Errorf("parse NATS CA %q", natsCfg.TLS.CAFile)
+			}
+			tlsCfg.RootCAs = pool
+		}
+		opts = append(opts, nats.Secure(tlsCfg))
+	}
+
+	nc, err := nats.Connect(strings.Join(natsCfg.Servers, ","), opts...)
+	if err != nil {
+		return fmt.Errorf("connect NATS for discovery recovery: %w", err)
+	}
+	defer nc.Close()
+
+	js, err := jetstream.New(nc)
+	if err != nil {
+		return fmt.Errorf("init jetstream for discovery recovery: %w", err)
+	}
+	kv, err := js.KeyValue(ctx, defaultDiscoveryBucket)
+	if err != nil {
+		return fmt.Errorf("open KV bucket %s: %w", defaultDiscoveryBucket, err)
+	}
+	if _, err := kv.Create(ctx, defaultDiscoveryLeaseKey, payload); err != nil {
+		return fmt.Errorf("create %s.%s: %w", defaultDiscoveryBucket, defaultDiscoveryLeaseKey, err)
 	}
 	return nil
 }
