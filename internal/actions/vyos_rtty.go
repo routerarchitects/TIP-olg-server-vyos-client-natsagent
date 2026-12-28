@@ -155,7 +155,7 @@ func (r *RealRTTYProcessRunner) Start(bin string, args []string) error {
 	select {
 	case err := <-done:
 		return fmt.Errorf("rtty exited immediately: %w", err)
-	case <-time.After(50 * time.Millisecond):
+	case <-time.After(250 * time.Millisecond):
 		return nil
 	}
 }
