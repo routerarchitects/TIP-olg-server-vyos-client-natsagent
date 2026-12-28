@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -32,7 +33,8 @@ func TestRelayDiscoveryLeaseOnceDeduplicatesAndRetries(t *testing.T) {
 	}
 
 	// Valid lease + transient error -> does not advance lastPublished, retries on next tick
-	payload1 := []byte(`{"event_type":"BOUND","lease_ip":"203.0.113.15","lease_expiry":1789134000,"option_138":"198.51.100.10:15002","timestamp":1789126800}`)
+	now := time.Now().UTC().Unix()
+	payload1 := []byte(fmt.Sprintf(`{"event_type":"BOUND","lease_ip":"203.0.113.15","lease_expiry":%d,"option_138":"198.51.100.10:15002","timestamp":%d}`, now+3600, now-60))
 	if err := os.WriteFile(leasePath, payload1, 0o644); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
@@ -55,7 +57,7 @@ func TestRelayDiscoveryLeaseOnceDeduplicatesAndRetries(t *testing.T) {
 	}
 
 	// Updated lease (RENEW) -> published
-	payload2 := []byte(`{"event_type":"RENEW","lease_ip":"203.0.113.15","lease_expiry":1789137600,"option_224":"controller.corp.com:15002","timestamp":1789130400}`)
+	payload2 := []byte(fmt.Sprintf(`{"event_type":"RENEW","lease_ip":"203.0.113.15","lease_expiry":%d,"option_224":"controller.corp.com:15002","timestamp":%d}`, now+7200, now))
 	if err := os.WriteFile(leasePath, payload2, 0o644); err != nil {
 		t.Fatalf("WriteFile 2: %v", err)
 	}
@@ -66,6 +68,9 @@ func TestRelayDiscoveryLeaseOnceDeduplicatesAndRetries(t *testing.T) {
 }
 
 func TestRelayDiscoveryLeaseValidationAndWithdrawalRetry(t *testing.T) {
+	now := time.Now().UTC().Unix()
+	ts := now - 60
+	exp := now + 3600
 	cases := []struct {
 		name    string
 		payload string
@@ -73,17 +78,17 @@ func TestRelayDiscoveryLeaseValidationAndWithdrawalRetry(t *testing.T) {
 	}{
 		{
 			name:    "valid BOUND with options",
-			payload: `{"event_type":"BOUND","lease_ip":"203.0.113.15","lease_expiry":1789134000,"option_138":"198.51.100.10:15002","timestamp":1789126800}`,
+			payload: fmt.Sprintf(`{"event_type":"BOUND","lease_ip":"203.0.113.15","lease_expiry":%d,"option_138":"198.51.100.10:15002","timestamp":%d}`, exp, ts),
 			wantPub: true,
 		},
 		{
 			name:    "valid RENEW without options",
-			payload: `{"event_type":"RENEW","lease_ip":"203.0.113.15","lease_expiry":1789134000,"timestamp":1789126800}`,
+			payload: fmt.Sprintf(`{"event_type":"RENEW","lease_ip":"203.0.113.15","lease_expiry":%d,"timestamp":%d}`, exp, ts),
 			wantPub: true,
 		},
 		{
 			name:    "valid REBIND with IPv6",
-			payload: `{"event_type":"REBIND","lease_ip":"2001:db8::1","lease_expiry":1789134000,"option_224":"ctrl.example.com:15002","timestamp":1789126800}`,
+			payload: fmt.Sprintf(`{"event_type":"REBIND","lease_ip":"2001:db8::1","lease_expiry":%d,"option_224":"ctrl.example.com:15002","timestamp":%d}`, exp, ts),
 			wantPub: true,
 		},
 		{
@@ -259,5 +264,12 @@ func TestRelayDiscoveryLeasePeriodicReconcileAndExpiry(t *testing.T) {
 	r.relayDiscoveryLeaseStep(context.Background(), leasePath, &state, expiredTime.Add(61*time.Second), pub, errGet)
 	if state.reconcileBackoff != 2*defaultDiscoveryReconcilePeriod {
 		t.Fatalf("expected backoff doubled to %v, got %v", 2*defaultDiscoveryReconcilePeriod, state.reconcileBackoff)
+	}
+
+	// 6. Fresh agent restart (empty lastPublished) with expired active lease MUST NOT publish.
+	var restartState discoveryRelayState
+	r.relayDiscoveryLeaseStep(context.Background(), leasePath, &restartState, expiredTime, pub, nil)
+	if len(puts) != 2 || restartState.lastPublished != nil {
+		t.Fatalf("expected expired active lease skipped on startup, got puts=%d lastPublished=%q", len(puts), string(restartState.lastPublished))
 	}
 }

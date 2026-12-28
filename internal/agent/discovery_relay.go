@@ -147,6 +147,16 @@ func (r *Runtime) relayDiscoveryLeaseStep(
 		return
 	}
 
+	// Do not publish an already-expired active lease on startup or changed payload paths.
+	// Withdrawal events (EXPIRE/RELEASE) with zero expiry remain allowed.
+	switch strings.TrimSpace(lease.EventType) {
+	case "BOUND", "RENEW", "REBIND":
+		if !isActiveUnexpiredLease(lease, now) {
+			r.logWarn("skipping expired active wan_dhcp lease", "path", leasePath, "event_type", lease.EventType, "lease_expiry", lease.LeaseExpiry)
+			return
+		}
+	}
+
 	if publishFn == nil {
 		publishFn = func(pCtx context.Context, data []byte) error {
 			return publishDiscoveryKV(pCtx, r.coreConfig.NATS, data)
