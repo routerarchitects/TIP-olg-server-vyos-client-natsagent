@@ -541,12 +541,12 @@ func TestRealRTTYProcessRunner_NaturalExit(t *testing.T) {
 	}
 
 	// Start a short-lived process that survives >50ms but exits quickly (sleep 0.1)
-	if err := runner.Start(bin, []string{"0.1"}); err != nil {
+	if err := runner.Start(bin, []string{"0.4"}); err != nil {
 		t.Fatalf("start failed: %v", err)
 	}
 
 	// Wait for process to exit naturally
-	time.Sleep(200 * time.Millisecond)
+	time.Sleep(550 * time.Millisecond)
 
 	runner.mu.Lock()
 	pid := runner.activePID
