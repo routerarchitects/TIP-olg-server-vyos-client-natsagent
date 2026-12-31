@@ -16,7 +16,17 @@ import (
 	"github.com/Telecominfraproject/olg-nats-agent-core/agentcore"
 )
 
-var ErrMTLSCertNotFound = errors.New("mTLS certificate or key not found: required for secure-rtty (checked /etc/olg/secrets, /etc/rtty, /etc/olg/client)")
+var ErrMTLSCertNotFound = errors.New("mTLS certificate or key not found: required for secure-rtty (checked /etc/rtty)")
+
+var (
+	defaultRTTYCertKeyCandidates = [][2]string{
+		{"/etc/rtty/cert.pem", "/etc/rtty/key.pem"},
+	}
+	defaultRTTYCACandidates = []string{
+		"/etc/rtty/ca.pem",
+		"/etc/olg/device-certs/ca.pem",
+	}
+)
 
 // RTTYProcessRunner abstracts process execution for rtty to enable unit testing.
 type RTTYProcessRunner interface {
@@ -190,26 +200,25 @@ func (e *VyOSRTTYExecutor) WithCACert(caFile string) *VyOSRTTYExecutor {
 	return e
 }
 
-func fileExists(path string) bool {
-	fi, err := os.Stat(path)
-	return err == nil && !fi.IsDir()
+func isReadableFile(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	return err == nil && fi.Mode().IsRegular()
 }
 
 func (e *VyOSRTTYExecutor) findCACert() string {
 	if e.caFile != "" {
 		return e.caFile
 	}
-	if c := os.Getenv("RTTY_CA_FILE"); c != "" && fileExists(c) {
+	if c := os.Getenv("RTTY_CA_FILE"); c != "" && isReadableFile(c) {
 		return c
 	}
-	candidates := []string{
-		"/etc/olg/device-certs/ca.pem",
-		"/etc/rtty/ca.pem",
-		"/etc/olg/secrets/ca.crt",
-		"/etc/olg/client/ca.crt",
-	}
-	for _, p := range candidates {
-		if fileExists(p) {
+	for _, p := range defaultRTTYCACandidates {
+		if isReadableFile(p) {
 			return p
 		}
 	}
@@ -222,18 +231,13 @@ func (e *VyOSRTTYExecutor) findCertAndKey() (string, string) {
 	}
 	if c := os.Getenv("RTTY_CERT_FILE"); c != "" {
 		if k := os.Getenv("RTTY_KEY_FILE"); k != "" {
-			if fileExists(c) && fileExists(k) {
+			if isReadableFile(c) && isReadableFile(k) {
 				return c, k
 			}
 		}
 	}
-	candidates := [][2]string{
-		{"/etc/olg/secrets/cert.pem", "/etc/olg/secrets/key.pem"},
-		{"/etc/rtty/cert.pem", "/etc/rtty/key.pem"},
-		{"/etc/olg/client/cert.pem", "/etc/olg/client/key.pem"},
-	}
-	for _, pair := range candidates {
-		if fileExists(pair[0]) && fileExists(pair[1]) {
+	for _, pair := range defaultRTTYCertKeyCandidates {
+		if isReadableFile(pair[0]) && isReadableFile(pair[1]) {
 			return pair[0], pair[1]
 		}
 	}

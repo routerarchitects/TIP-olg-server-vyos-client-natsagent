@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -619,5 +622,82 @@ func TestRealRTTYProcessRunner_SIGKILLEscalation(t *testing.T) {
 	defer runner.mu.Unlock()
 	if runner.activePID != 0 || runner.activeCmd != nil || runner.activeDone != nil {
 		t.Fatalf("expected all runner state cleared after KillExisting")
+	}
+}
+
+func TestVyOSRTTYAuthoritativeCertPathsNoLegacyFallback(t *testing.T) {
+	wantCertKeys := [][2]string{
+		{"/etc/rtty/cert.pem", "/etc/rtty/key.pem"},
+	}
+	if !reflect.DeepEqual(defaultRTTYCertKeyCandidates, wantCertKeys) {
+		t.Fatalf("defaultRTTYCertKeyCandidates = %v, want %v", defaultRTTYCertKeyCandidates, wantCertKeys)
+	}
+
+	wantCAs := []string{
+		"/etc/rtty/ca.pem",
+		"/etc/olg/device-certs/ca.pem",
+	}
+	if !reflect.DeepEqual(defaultRTTYCACandidates, wantCAs) {
+		t.Fatalf("defaultRTTYCACandidates = %v, want %v", defaultRTTYCACandidates, wantCAs)
+	}
+
+	if !strings.Contains(ErrMTLSCertNotFound.Error(), "/etc/rtty") {
+		t.Fatalf("ErrMTLSCertNotFound should mention /etc/rtty, got: %v", ErrMTLSCertNotFound)
+	}
+	for _, legacy := range []string{"/etc/olg/secrets", "/etc/olg/client", "ca.crt"} {
+		if strings.Contains(ErrMTLSCertNotFound.Error(), legacy) {
+			t.Fatalf("ErrMTLSCertNotFound should not reference legacy path %q: %v", legacy, ErrMTLSCertNotFound)
+		}
+	}
+
+	tmpDir := t.TempDir()
+	certFile := filepath.Join(tmpDir, "cert.pem")
+	keyFile := filepath.Join(tmpDir, "key.pem")
+	caFile := filepath.Join(tmpDir, "ca.pem")
+	if err := os.WriteFile(certFile, []byte("cert"), 0o644); err != nil {
+		t.Fatalf("write cert: %v", err)
+	}
+	if err := os.WriteFile(keyFile, []byte("key"), 0o600); err != nil {
+		t.Fatalf("write key: %v", err)
+	}
+	if err := os.WriteFile(caFile, []byte("ca"), 0o644); err != nil {
+		t.Fatalf("write ca: %v", err)
+	}
+
+	// Valid env overrides succeed.
+	t.Setenv("RTTY_CERT_FILE", certFile)
+	t.Setenv("RTTY_KEY_FILE", keyFile)
+	t.Setenv("RTTY_CA_FILE", caFile)
+	exec := NewVyOSRTTYExecutor(&fakeRTTYProcessRunner{})
+	gotCert, gotKey := exec.findCertAndKey()
+	if gotCert != certFile || gotKey != keyFile {
+		t.Fatalf("findCertAndKey() = (%q, %q), want (%q, %q)", gotCert, gotKey, certFile, keyFile)
+	}
+	if gotCA := exec.findCACert(); gotCA != caFile {
+		t.Fatalf("findCACert() = %q, want %q", gotCA, caFile)
+	}
+
+	// Directory and missing paths are rejected by isReadableFile.
+	if isReadableFile(tmpDir) {
+		t.Fatalf("isReadableFile(%q) = true for directory, want false", tmpDir)
+	}
+	if isReadableFile(filepath.Join(tmpDir, "missing.pem")) {
+		t.Fatal("isReadableFile returned true for missing file")
+	}
+
+	// Unreadable key file fails env override (skip if running as root).
+	if os.Geteuid() != 0 {
+		unreadableKey := filepath.Join(tmpDir, "unreadable.key")
+		if err := os.WriteFile(unreadableKey, []byte("secret"), 0o000); err != nil {
+			t.Fatalf("write unreadable key: %v", err)
+		}
+		if isReadableFile(unreadableKey) {
+			t.Fatal("isReadableFile returned true for unreadable file")
+		}
+		t.Setenv("RTTY_KEY_FILE", unreadableKey)
+		c, k := exec.findCertAndKey()
+		if c == certFile && k == unreadableKey {
+			t.Fatal("findCertAndKey accepted unreadable env key file")
+		}
 	}
 }
